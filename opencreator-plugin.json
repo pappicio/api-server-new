@@ -1,0 +1,21 @@
+{
+  "id": "api-server",
+  "name": "API Server",
+  "version": "1.12.0",
+  "description": "Native C API Server for Creator 5. The Mode Monitor remains a separate Python component on the SBC.",
+  "startup": [
+    {
+      "name": "api-server",
+      "exec": "scripts/api-server.sh",
+      "type": "service"
+    }
+  ],
+  "restart": [
+    "klipper"
+  ],
+  "scripts": {
+    "install": "install.sh",
+    "update": "update.sh",
+    "uninstall": "uninstall.sh"
+  }
+}

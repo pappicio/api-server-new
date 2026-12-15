@@ -1,0 +1,709 @@
+(() => {
+    if (window.openCreatorDashboardLoaded) return;
+    window.openCreatorDashboardLoaded = true;
+
+    const API = new URL("/api/dashboard", document.currentScript.src).href;
+    const PLUGINS_API = new URL("/api/plugins", document.currentScript.src).href;
+    const REPORT_API = new URL("/api/plugins/report", document.currentScript.src).href;
+    const SYNC_API = new URL("/api/synchronization", document.currentScript.src).href;
+    let panel;
+    let refreshTimer;
+
+    const el = (tag, cls, value) => {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (value !== undefined) node.textContent = value;
+        return node;
+    };
+
+    const section = (parent, title) => {
+        const block = el("section", "oc-section");
+        const sectionIds = {
+            "Printer": "oc-printer",
+            "Data Synchronization": "oc-synchronization",
+            "Temperatures": "oc-temperatures",
+            "MCU boards": "oc-mcus",
+            "Community Projects": "oc-plugins"
+        };
+        if (sectionIds[title]) block.id = sectionIds[title];
+        block.appendChild(el("h3", "", title));
+        parent.appendChild(block);
+        return block;
+    };
+
+    const row = (parent, label, value, state, extraClass) => {
+        const line = el("div", "oc-row");
+        if (extraClass) line.classList.add(extraClass);
+        line.appendChild(el("span", "oc-label", label));
+        const result = el("span", "oc-value", value);
+        if (state) result.classList.add("oc-" + state);
+        line.appendChild(result);
+        parent.appendChild(line);
+    };
+
+    const addressRow = (parent, kind, hostname, ip, online) => {
+        const line = el("div", "oc-row");
+        line.dataset.host = kind;
+        const label = el("span", "oc-label");
+        label.appendChild(document.createTextNode(`${kind} name: `));
+        label.appendChild(el("span", "oc-good", hostname));
+        label.appendChild(document.createTextNode(" - IP:"));
+        line.appendChild(label);
+        line.appendChild(el("span", `oc-value oc-${online ? "good" : "bad"}`, ip || "Unavailable"));
+        parent.appendChild(line);
+    };
+
+    const addressRows = (parent, data) => {
+        const network = data.network || {};
+        addressRow(parent, "SBC", network.radxa_hostname || "opencreatorsbc.local",
+            network.radxa_ip, !!data.external_host?.reachable);
+        addressRow(parent, "SOC", network.creator_hostname || "opencreatorsoc.local",
+            network.creator_ip, !!network.creator_ip);
+    };
+
+    // Updates only the address and print state rows, without redrawing the page.
+    async function refreshAddresses() {
+        try {
+            const response = await fetch(API, { cache: "no-store" });
+            if (!response.ok) return;
+            const fresh = el("div");
+            const data = await response.json();
+            addressRows(fresh, data);
+            const stateValue = document.querySelector("[data-print-state] .oc-value");
+            if (stateValue) {
+                stateValue.textContent = printState(data.printer?.print);
+                showRemote(stateValue.closest("article"), data);
+            }
+            for (const line of Array.from(fresh.children)) {
+                document.querySelector(`.oc-row[data-host="${line.dataset.host}"]`)
+                    ?.replaceWith(line);
+            }
+        } catch (_) {}
+    }
+
+    const printState = print => {
+        const state = print?.state || "Unknown";
+        return ["printing", "paused"].includes(state) && Number.isFinite(print.progress)
+            ? `${state} (${Math.floor(print.progress * 100)}%)`
+            : state;
+    };
+
+    // In tunneled mode Klipper runs on the other side: link to its Mainsail.
+    const showRemote = (info, data) => {
+        if (data.soc?.mode !== "tunneled") return;
+        const host = data.network?.radxa_hostname || "opencreatorsbc.local";
+        for (const line of info.querySelectorAll("[data-remote] .oc-value")) {
+            const link = el("a", "", "On SBC ↗");
+            link.href = `${window.location.protocol}//${host}/`;
+            link.target = "_blank";
+            link.rel = "noopener";
+            link.title = "Open the On SBC Mainsail";
+            link.style.color = "inherit";
+            line.className = "oc-value oc-good";
+            line.replaceChildren(link);
+        }
+    };
+
+    const temperature = value =>
+        value && Number.isFinite(value.temperature)
+            ? `${value.temperature.toFixed(1)} °C`
+            : "Unavailable";
+
+    function createPanel() {
+        const panel = el("main", "oc-panel");
+        const content = el("div", "oc-content");
+
+        content.id = "oc-dashboard-content";
+        content.appendChild(el("p", "oc-loading", "Loading dashboard…"));
+
+        panel.appendChild(content);
+        document.body.appendChild(panel);
+    }
+
+
+
+    function renderPluginLinks(parent, plugins) {
+        const links = (plugins || []).filter(
+            item => /^https?:\/\//i.test(item.open_link || "")
+        );
+        if (!links.length) return;
+
+        // Not a <section>: the page layout counts sections by position.
+        const bar = el("nav", "oc-plugin-links");
+        for (const item of links) {
+            const button = el("a", "oc-plugin-link", item.name || item.id);
+            button.href = item.open_link;
+            button.target = "_blank";
+            button.rel = "noopener noreferrer";
+            bar.appendChild(button);
+        }
+        parent.appendChild(bar);
+    }
+
+    const FILTERS = [
+        ["all", "All", () => true],
+        ["inst", "Installed", p => p.installed],
+        ["upd", "To update", p => p.update === "update"],
+        ["out", "Not in catalog", p => p.installed && !p.catalog],
+        ["avail", "Available", p => !p.installed],
+        ["broken", "Broken", p => p.state === "BROKEN"]
+    ];
+    let report = null;
+    let reportFilter = "all";
+    let reportMessage = "";
+    let reportBusy = false;
+
+    function drawPlugins() {
+        const block = document.getElementById("oc-plugins");
+        if (!block) return;
+        block.replaceChildren(el("h3", "", "Community Projects"));
+
+        const bar = el("div", "oc-pl-bar");
+        for (const [label, check] of [["↻ Reload", false], ["Check for updates", true]]) {
+            const button = el("button", check ? "oc-pl-button primary" : "oc-pl-button", label);
+            button.type = "button";
+            button.disabled = reportBusy;
+            button.addEventListener("click", () => loadReport(check));
+            bar.appendChild(button);
+        }
+        bar.appendChild(el("span", "oc-pl-message", reportMessage));
+        block.appendChild(bar);
+        if (!report) return;
+
+        const tiles = el("div", "oc-pl-tiles");
+        for (const [key, label, test] of FILTERS) {
+            const tile = el("button", key === reportFilter ? "oc-pl-tile active" : "oc-pl-tile");
+            tile.type = "button";
+            const count = key === "upd" && !report.checked
+                ? "?" : report.plugins.filter(test).length;
+            tile.appendChild(el("strong", "", String(count)));
+            tile.appendChild(el("small", "", label));
+            tile.addEventListener("click", () => {
+                reportFilter = key;
+                drawPlugins();
+            });
+            tiles.appendChild(tile);
+        }
+        block.appendChild(tiles);
+
+        const grid = el("div", "oc-pl-grid");
+        const test = FILTERS.find(item => item[0] === reportFilter)[2];
+        for (const plugin of report.plugins.filter(test)) {
+            const card = el("article", "oc-pl-card");
+            const badges = el("div", "oc-pl-badges");
+            const badge = (text, color) =>
+                badges.appendChild(el("span", `oc-pl-badge ${color}`, text));
+            if (!plugin.installed) {
+                badge("Not installed", "blue");
+            } else {
+                badge(plugin.state, plugin.state === "BROKEN" ? "red"
+                    : plugin.state === "enabled" ? "green" : "gray");
+                if (!plugin.catalog) badge("Not in catalog", "orange");
+                if (plugin.otherOrigin) badge("Different origin", "orange");
+                if (plugin.update === "ok") badge("Up to date", "green");
+                if (plugin.update === "update") badge("Update available", "orange");
+                if (plugin.update === "ahead") badge("Local ahead", "blue");
+                if (plugin.update === "unknown") badge("Cannot check", "gray");
+                if (plugin.dirty) badge("Modified locally", "red");
+            }
+            card.appendChild(el("h4", "", plugin.name));
+            card.appendChild(badges);
+            card.appendChild(el("p", "", plugin.description || ""));
+            card.appendChild(el("small", "", plugin.installed
+                ? [plugin.id, `v${plugin.version}`, plugin.commit].filter(Boolean).join(" · ")
+                : plugin.id));
+            card.appendChild(el("small", "", plugin.url || "Local only"));
+            grid.appendChild(card);
+        }
+        block.appendChild(grid);
+    }
+
+    async function loadReport(check) {
+        if (reportBusy) return;
+        reportBusy = true;
+        reportMessage = check ? "Checking repositories…" : "Loading…";
+        drawPlugins();
+        try {
+            const response = await fetch(
+                REPORT_API + (check ? "?check=1" : ""), { cache: "no-store" }
+            );
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+            report = data;
+            reportMessage = data.catalogOk ? "" : "Catalog not readable";
+        } catch (error) {
+            reportMessage = `Error: ${error.message}`;
+        }
+        reportBusy = false;
+        drawPlugins();
+    }
+
+    // Information only: the dashboard cannot install, update or remove plugins.
+    function renderPlugins(parent) {
+        section(parent, "Community Projects").id = "oc-plugins";
+        drawPlugins();
+        if (!report) loadReport(false);
+    }
+
+    function renderControls(parent, data) {
+        const controls = section(parent, "Controls");
+        const actions = el("div", "oc-control-actions");
+
+        if (data.soc.mode === "tunneled") {
+            const goSoc = el("button", "oc-control-button", "Go SoC");
+            goSoc.type = "button";
+            goSoc.addEventListener("click", () => {
+                if (window.confirm("Switch the Creator 5 to SoC mode?")) {
+                    window.open("/api/go-soc", "_blank", "noopener");
+                }
+            });
+            actions.appendChild(goSoc);
+        }
+
+        const currentScreen = String(data.creator.screen || "").toLowerCase();
+
+        for (const screen of ["grumpy", "helix"]) {
+            const label = screen === "grumpy"
+                ? "Switch to Grumpy"
+                : "Switch to Helix";
+
+            const button = el("button", "oc-control-button", label);
+            button.type = "button";
+            button.disabled = currentScreen === screen;
+
+            button.addEventListener("click", async () => {
+                if (!window.confirm(`Switch the screen to ${screen}?`)) {
+                    return;
+                }
+
+                button.disabled = true;
+                try {
+                    const response = await fetch(`/api/screen/${screen}`, {
+                        method: "POST",
+                        cache: "no-store"
+                    });
+                    const result = await response.json();
+
+                    if (!response.ok || !result.success) {
+                        throw new Error(result.error || `HTTP ${response.status}`);
+                    }
+
+                    await refresh();
+                } catch (error) {
+                    window.alert(`Screen switch failed: ${error.message}`);
+                    button.disabled = false;
+                }
+            });
+
+            actions.appendChild(button);
+        }
+
+        const tunneled = el("button", "oc-control-button", "Switch to Tunneled");
+        tunneled.type = "button";
+        tunneled.disabled =
+            data.external_host?.reachable !== true ||
+            data.soc.mode === "tunneled";
+
+        tunneled.addEventListener("click", () => {
+            if (tunneled.disabled) return;
+
+            if (!window.confirm("Switch the Creator 5 to Tunneled mode?")) {
+                return;
+            }
+
+            window.top.location.href = `${window.location.protocol}//${window.location.hostname}:8765/go_tunneled`;
+        });
+
+        actions.appendChild(tunneled);
+        controls.appendChild(actions);
+    }
+
+
+    function parseToolchanges(value) {
+        if (typeof value !== "string") return null;
+        const result = {};
+        for (const line of value.split(/\r?\n/)) {
+            const match = line.match(/^\s*(Total|T[0-3])\s*:\s*(\d+)\s*$/i);
+            if (match) result[match[1].toUpperCase()] = Number(match[2]);
+        }
+        return Object.keys(result).length ? result : null;
+    }
+
+    function decodeFile(info) {
+        if (!info || info.exists !== true || typeof info.data !== "string") return null;
+        try {
+            const binary = atob(info.data);
+            return Uint8Array.from(binary, char => char.charCodeAt(0));
+        } catch {
+            return null;
+        }
+    }
+
+    function fileDate(info) {
+        if (!Number.isFinite(info?.mtime_ns)) return "Unknown";
+        return new Date(info.mtime_ns / 1e6).toLocaleString();
+    }
+
+    function calibrationDetails(filename, info) {
+        const bytes = decodeFile(info);
+        if (!bytes) return "File unavailable";
+
+        const size = `${bytes.length.toLocaleString()} bytes`;
+
+        try {
+            let raw = new TextDecoder().decode(bytes);
+            raw = raw.replace(/\/\*[\s\S]*?\*\//g, "");
+            const data = JSON.parse(raw);
+
+            if (filename === "extruder.json") {
+                const number = value =>
+                    Number.isFinite(Number(value)) ? Number(value).toFixed(3) : "not set";
+
+                const tools = ["t0", "t1", "t2", "t3"].map(key =>
+                    `${key.toUpperCase()}: X ${number(data[key + "_offset_x"])}, Y ${number(data[key + "_offset_y"])}, Z ${number(data[key + "_offset_z"])}`
+                );
+
+                return [
+                    size,
+                    `Focal offset: ${data.focal_offset ?? "not set"}`,
+                    `Pixel distance: ${data.pixel_distance ?? "not set"}`,
+                    `Current extruder: ${data.now_extruder ?? "not set"}`,
+                    ...tools
+                ].join(" · ");
+            }
+
+            return [
+                size,
+                ...Object.entries(data).map(([key, value]) => `${key}: ${value}`)
+            ].join(" · ");
+        } catch {
+            return size + " · Unreadable calibration data";
+        }
+    }
+
+
+    function renderSynchronization(parent, data) {
+        const block = section(parent, "Data Synchronization");
+        const directionRow = el("div", "oc-sync-direction");
+        directionRow.appendChild(el(
+            "span", "oc-sync-direction-label", "Current direction"
+        ));
+        directionRow.appendChild(el(
+            "span", "oc-sync-direction-value",
+            data?.sync_direction || "Unavailable"
+        ));
+        block.appendChild(directionRow);
+
+        if (!data || data.success === false) {
+            row(block, "Synchronization data", data?.error || "Unavailable", "bad");
+            return;
+        }
+
+        const creator = data.creator || data;
+        const external = data.external_host || {};
+        const hostAvailable = external.available === true;
+        const mode = data.mode;
+        const filesA = creator.firmware_res?.files || {};
+        const filesB = external.firmware_res?.files || {};
+
+        const card = title => {
+            const node = el("div", "oc-sync-card");
+            node.appendChild(el("h4", "", title));
+            block.appendChild(node);
+            return node;
+        };
+
+        const status = (node, valid, equal) => {
+            const value = !hostAvailable || !valid
+                ? ["Unavailable", "bad"]
+                : equal ? ["Synced", "good"] : ["Out of sync", "bad"];
+            row(node, "Sync status", value[0], value[1], "oc-status-row");
+        };
+
+        const addSyncButton = (node, item, valid, equal) => {
+            const label = "Sync";
+            const canSync = hostAvailable && valid && !equal &&
+                (mode === "soc" || mode === "tunneled");
+
+            const button = el("button", "oc-sync-button", label);
+            button.type = "button";
+            button.disabled = !canSync;
+
+            button.addEventListener("click", async () => {
+                button.disabled = true;
+                button.textContent = "Syncing…";
+
+                try {
+                    const response = await fetch(`${SYNC_API}/${item}`, {
+                        method: "POST"
+                    });
+                    const result = await response.json();
+
+                    if (!response.ok || result.success !== true)
+                        throw new Error(result.error || `HTTP ${response.status}`);
+
+                    await refresh();
+                } catch (error) {
+                    window.alert(`Synchronization failed: ${error.message}`);
+                    button.disabled = !canSync;
+                    button.textContent = label;
+                }
+            });
+
+            node.appendChild(button);
+        };
+
+        const toolchanges = value => {
+            const parsed = parseToolchanges(value || "");
+            return parsed
+                ? ["TOTAL", "T0", "T1", "T2", "T3"]
+                    .map(key => `${key}: ${parsed[key] ?? "—"}`).join(" · ")
+                : "Unavailable";
+        };
+
+        const aTools = parseToolchanges(creator.toolchanges || "");
+        const bTools = parseToolchanges(external.toolchanges || "");
+
+        const toolsCard = card("Toolchanges");
+        // One value at a time: External Host, then Creator 5, so a
+        // difference is easy to see; differing pairs are highlighted.
+        for (const key of ["TOTAL", "T0", "T1", "T2", "T3"]) {
+            const diff = hostAvailable && bTools && aTools &&
+                String(bTools[key]) !== String(aTools[key]);
+            row(toolsCard, `${key} · External Host`,
+                hostAvailable && bTools ? String(bTools[key] ?? "—") : "Unavailable",
+                hostAvailable && bTools ? (diff ? "warning" : "good") : "bad", "oc-nozzle-hours-row");
+            row(toolsCard, `${key} · Creator 5`,
+                aTools ? String(aTools[key] ?? "—") : "Unavailable",
+                aTools ? (diff ? "warning" : "good") : "bad", "oc-nozzle-hours-row");
+        }
+        const toolsValid = !!aTools && !!bTools;
+        const toolsEqual = toolsValid &&
+            JSON.stringify(aTools) === JSON.stringify(bTools);
+        status(toolsCard, toolsValid, toolsEqual);
+        addSyncButton(toolsCard, "toolchanges", toolsValid, toolsEqual);
+
+        const hoursCard = card("Nozzle Hours");
+        const aHours = creator.nozzle_hours || {};
+        const bHours = external.nozzle_hours || {};
+        const hourKeys = Array.from({length: 4}, (_, i) => `nozzle_seconds_t${i}`);
+        let hoursValid = true;
+        let hoursEqual = true;
+
+        for (let i = 0; i < 4; i++) {
+            const key = `nozzle_seconds_t${i}`;
+            const a = aHours[key];
+            const b = bHours[key];
+            const valid = Number.isFinite(a) && Number.isFinite(b);
+            hoursValid = hoursValid && valid;
+            hoursEqual = hoursEqual && valid && a === b;
+
+            const diff = valid && hostAvailable && a !== b;
+            row(hoursCard, `T${i} · External Host`,
+                hostAvailable && Number.isFinite(b) ? `${(b / 3600).toFixed(2)} h` : "Unavailable",
+                hostAvailable && Number.isFinite(b) ? (diff ? "warning" : "good") : "bad", "oc-nozzle-hours-row");
+            row(hoursCard, `T${i} · Creator 5`,
+                Number.isFinite(a) ? `${(a / 3600).toFixed(2)} h` : "Unavailable",
+                Number.isFinite(a) ? (diff ? "warning" : "good") : "bad", "oc-nozzle-hours-row");
+        }
+        status(hoursCard, hoursValid, hoursEqual);
+        addSyncButton(hoursCard, "nozzle_hours", hoursValid, hoursEqual);
+
+        const calibrationSummary = (filename, info) => {
+            const bytes = decodeFile(info);
+            if (!info?.exists || !bytes) return "Unavailable";
+
+            const size = `${bytes.length.toLocaleString()} bytes`;
+            try {
+                let raw = new TextDecoder().decode(bytes);
+                raw = raw.replace(/\/\*[\s\S]*?\*\//g, "");
+                const values = JSON.parse(raw);
+
+                if (filename === "extruder.json") {
+                    return [
+                        size,
+                        `Focal offset: ${values.focal_offset ?? "not set"}`,
+                        `Pixel distance: ${values.pixel_distance ?? "not set"}`,
+                        ...["t0", "t1", "t2", "t3"].map(key => {
+                            // flat keys (t0_offset_x/y/z) or a nested "offsets" object
+                            const v = values.offsets?.[key] ||
+                                (values[`${key}_offset_x`] !== undefined
+                                    ? { x: values[`${key}_offset_x`],
+                                        y: values[`${key}_offset_y`],
+                                        z: values[`${key}_offset_z`] }
+                                    : null);
+                            return v
+                                ? `${key.toUpperCase()}: X ${Number(v.x).toFixed(3)}, Y ${Number(v.y).toFixed(3)}, Z ${Number(v.z).toFixed(3)}`
+                                : `${key.toUpperCase()}: unavailable`;
+                        })
+                    ].join(" · ");
+                }
+
+                return [
+                    size,
+                    ...Object.entries(values).map(([key, value]) => `${key}: ${value}`)
+                ].join(" · ");
+            } catch {
+                return `${size} · Unreadable calibration data`;
+            }
+        };
+
+        const renderCalibrationCard = (title, filename) => {
+            const node = card(title);
+            const a = filesA[filename];
+            const b = filesB[filename];
+            const aExists = a?.exists === true;
+            const bExists = b?.exists === true;
+
+            // External Host / Creator 5 one above the other for each value
+            const dataA = calibrationSummary(filename, a);
+            const dataB = hostAvailable ? calibrationSummary(filename, b) : "Unavailable";
+            const diffPresent = hostAvailable && aExists !== bExists;
+            const diffData = hostAvailable && aExists && bExists && dataA !== dataB;
+
+            row(node, "External Host",
+                hostAvailable && bExists ? `Present · ${fileDate(b)}` : "Unavailable",
+                hostAvailable && bExists ? (diffPresent ? "warning" : "good") : "bad");
+            row(node, "Creator 5",
+                aExists ? `Present · ${fileDate(a)}` : "Unavailable",
+                aExists ? (diffPresent ? "warning" : "good") : "bad");
+            row(node, "External Host data", dataB,
+                hostAvailable && bExists ? (diffData ? "warning" : "good") : "bad");
+            row(node, "Creator 5 data", dataA,
+                aExists ? (diffData ? "warning" : "good") : "bad");
+
+            const valid = !!a && !!b &&
+                typeof a.exists === "boolean" &&
+                typeof b.exists === "boolean" &&
+                (!a.exists || typeof a.data === "string") &&
+                (!b.exists || typeof b.data === "string");
+            const equal = valid && a.exists === b.exists &&
+                (!a.exists || a.data === b.data);
+
+            status(node, valid, equal);
+            addSyncButton(node, filename === "extruder.json" ? "extruder" : "zoffset",
+                valid, equal);
+        };
+
+        renderCalibrationCard("Extruder Calibration", "extruder.json");
+        renderCalibrationCard("Z Offset Calibration", "zoffset.json");
+
+
+
+        if (!hostAvailable) {
+            block.appendChild(el("p", "oc-sync-note",
+                "Manual synchronization is unavailable while the External Host is offline."
+            ));
+        }
+    }
+
+    function render(data, pluginData, syncData) {
+        const content = document.getElementById("oc-dashboard-content");
+        content.replaceChildren();
+
+        renderPluginLinks(content, pluginData?.plugins);
+        const printer = section(content, "Printer");
+        // Rows go in a card with a subtitle, like the Toolchanges card.
+        const info = el("article", "oc-sync-card oc-info-card");
+        info.appendChild(el("h4", "", "Infos"));
+        printer.appendChild(info);
+        addressRows(info, data);
+
+        row(info, "Klipper", data.printer.connected
+            ? data.printer.state : "Disconnected",
+            data.printer.connected ? "good" : "bad");
+        info.lastElementChild.dataset.remote = "";
+        row(info, "Print state",
+            printState(data.printer.print));
+        info.lastElementChild.dataset.printState = "";
+        info.lastElementChild.dataset.remote = "";
+        showRemote(info, data);
+        row(info, "Creator 5 API",
+            data.creator.reachable ? "Online" : "Offline",
+            data.creator.reachable ? "good" : "bad");
+        row(info, "SoC mode",
+            data.soc.mode || "Unavailable",
+            data.soc.mode ? "good" : "bad");
+        row(info, "Screen",
+            data.creator.screen || "Unknown");
+
+        renderControls(printer, data);
+        const external = data.external_host || {};
+        row(
+            info,
+            "External Host",
+            external.configured
+                ? (external.reachable ? "Online" : "Offline")
+                : "Not configured",
+            external.reachable ? "good" : (external.configured ? "bad" : "")
+        );
+        renderSynchronization(content, syncData);
+
+        const temps = section(content, "Temperatures");
+        temps.classList.add("oc-flow");
+        if (data.temperatures.external_host) {
+            row(temps, "External Host", temperature(data.temperatures.external_host));
+        }
+        row(temps, "Mainboard", temperature(data.temperatures.mainboard));
+        row(temps, "Toolhead", temperature(data.temperatures.toolhead));
+        row(temps, "Nozzle", temperature(data.temperatures.nozzle));
+        row(temps, "Bed", temperature(data.temperatures.bed));
+
+        const mcus = section(content, "MCU boards");
+        mcus.classList.add("oc-flow");
+        for (const [name, info] of Object.entries(data.mcus)) {
+            row(mcus, name.replace("mcu ", "").toUpperCase(),
+                info.connected ? (info.chip || "Connected") : "Unavailable",
+                info.connected ? "good" : "bad");
+        }
+
+        renderPlugins(content);
+
+        content.appendChild(el(
+            "div", "oc-footer",
+            "Local dashboard"
+        ));
+    }
+
+    async function refresh() {
+        const content = document.getElementById("oc-dashboard-content");
+        try {
+            const [response, pluginsResponse, syncResponse] = await Promise.all([
+                fetch(API, { cache: "no-store" }),
+                fetch(PLUGINS_API, { cache: "no-store" }),
+                fetch(SYNC_API, { cache: "no-store" })
+            ]);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            const data = await response.json();
+            let plugins = { plugins: [], error: null };
+
+            if (pluginsResponse.ok) {
+                plugins = await pluginsResponse.json();
+            } else {
+                plugins.error = `Plugins API HTTP ${pluginsResponse.status}`;
+            }
+
+            let syncData = {};
+            if (syncResponse.ok) {
+                syncData = await syncResponse.json();
+            } else {
+                syncData = {
+                    success: false,
+                    error: `Local data API HTTP ${syncResponse.status}`
+                };
+            }
+
+            render(data, plugins, syncData);
+        } catch (error) {
+            content.replaceChildren(
+                el("p", "oc-error", `Dashboard connection error: ${error.message}`)
+            );
+        }
+    }
+
+    createPanel();
+    refresh();
+    window.setInterval(refreshAddresses, 60000);
+
+})();
